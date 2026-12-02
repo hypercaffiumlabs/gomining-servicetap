@@ -10,6 +10,13 @@ on:
     # shifts an hour earlier during EST/winter since GitHub's scheduler
     # doesn't follow DST).
     - cron: "15 23,0-5 * * *"
+    # Daytime catch-ups, for nights when GitHub skips every slot above (seen
+    # 2026-12-02: none of the seven started). They do nothing once the day has
+    # been tapped. 11:47, 15:47 and 19:47 UTC = 6:47am, 10:47am and 2:47pm
+    # Eastern in winter, an hour later in summer. If you change these, update
+    # the two strings in the "window" step below to match.
+    - cron: "47 11,15 * * *"
+    - cron: "47 19 * * *"
   workflow_dispatch: {}
 
 # Never let two runs overlap. GoMining rotates the refresh token on every use,
@@ -34,24 +41,32 @@ jobs:
     # default before being killed.
     timeout-minutes: 10
     steps:
-      # Quiet vs loud failures. Several runs fire each night, and a tap only
-      # has to succeed once per UTC day. So a failed run only fails the job
+      # Quiet vs loud failures. Several runs are scheduled each day, and a tap
+      # only has to succeed once per UTC day. So a failed run only fails the job
       # (and sends GitHub's "Run failed" email) when it matters:
-      #   - it's the last chance of the night (UTC hour 5-22: the 05:15 slot,
-      #     which GitHub often starts an hour or two late) or a manual run, AND
+      #   - it's the day's final catch-up (19:47 UTC) or a manual run, AND
       #   - no run has tapped successfully yet this UTC day.
       # Earlier failures are "quiet": the job ends green with a warning and
-      # the next hourly run tries again. Two things stay loud regardless: a
-      # dead session (retrying can't fix it, see the last step) and Sentry's
-      # "no successful tap tonight" cron alert, which catches the case where
-      # GitHub never starts the last-chance run at all (see main() in
+      # a later run tries again. Two things stay loud regardless: a dead
+      # session in a nightly run (retrying can't fix it, see the last steps)
+      # and Sentry's "no successful tap today" cron alert, which catches the
+      # case where GitHub never starts the final run at all (see main() in
       # gomining_maintenance.py).
-      - name: Work out where this run sits in tonight's window
+      - name: Work out where this run sits in today's schedule
         id: window
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
         run: |
           hour=$(date -u +%-H)
           echo "today=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || { [ "$hour" -ge 5 ] && [ "$hour" -lt 23 ]; }; then
+          catch_up=false
+          if [ "$SCHEDULE" = "47 11,15 * * *" ] || [ "$SCHEDULE" = "47 19 * * *" ]; then
+            catch_up=true
+          fi
+          echo "catch_up=$catch_up" >> "$GITHUB_OUTPUT"
+          # The hour check keeps a final run that GitHub starts after midnight
+          # (so already in the next day) from counting as that day's last chance.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || { [ "$SCHEDULE" = "47 19 * * *" ] && [ "$hour" -ge 19 ]; }; then
             echo "last_chance=true" >> "$GITHUB_OUTPUT"
           else
             echo "last_chance=false" >> "$GITHUB_OUTPUT"
@@ -69,6 +84,16 @@ jobs:
           key: tap-done-${{ steps.window.outputs.today }}
           lookup-only: true
 
+      - name: Skip a catch-up run that isn't needed
+        id: gate
+        run: |
+          if [ "${{ steps.window.outputs.catch_up }}" = "true" ] && [ "${{ steps.done.outputs.cache-hit }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Today's tap already succeeded -- this catch-up run has nothing to do."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Decide whether a failure should be loud
         id: mode
         run: |
@@ -81,14 +106,17 @@ jobs:
           fi
 
       - name: Check out repo
+        if: steps.gate.outputs.skip != 'true'
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: steps.gate.outputs.skip != 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Reuse the downloaded Chromium (Actions cache)
+        if: steps.gate.outputs.skip != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
@@ -96,6 +124,7 @@ jobs:
 
       - name: Install dependencies
         id: install
+        if: steps.gate.outputs.skip != 'true'
         # This step hung for 49+ minutes once (2026-08-17) before the
         # job-level timeout above existed. A step-specific timeout makes
         # that failure mode instantly identifiable in the Actions log
@@ -117,6 +146,7 @@ jobs:
           fi
 
       - name: Restore the saved GoMining login (Actions cache)
+        if: steps.gate.outputs.skip != 'true'
         # Cache mode only (COOKIE_STORE=cache, set per-repo by the setup wizard): GoMining
         # rotates the login every time it is used, so each run saves the new one for the next.
         # This restores whatever was saved last; restore-keys' prefix picks the MOST RECENTLY
@@ -189,12 +219,14 @@ jobs:
 
       - name: Note a quiet failure
         if: steps.install.outcome == 'failure' || steps.tap.outcome == 'failure'
-        run: echo "::warning::This run failed, but quietly -- a later run tonight will retry, or today's tap already succeeded. No action needed unless the last run of the night fails too."
+        run: echo "::warning::This run failed, but quietly -- a later run today will retry, or today's tap already succeeded. No action needed unless the day's final run fails too."
 
       - name: Fail loudly on a dead session
         # A dead session fails identically on every retry, so there's no
         # point waiting for the last chance -- re-capture the cookies now.
-        if: steps.tap.outputs.session_expired == 'true'
+        # Except in the earlier catch-ups: the nightly runs have already emailed
+        # about it, and the final catch-up repeats it if the day is still untapped.
+        if: steps.tap.outputs.session_expired == 'true' && (steps.window.outputs.catch_up != 'true' || steps.window.outputs.last_chance == 'true')
         run: |
           echo "::error::A GoMining session expired -- re-capture cookies (capture-cookies skill). See the run log for which account."
           exit 1
