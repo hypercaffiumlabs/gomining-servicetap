@@ -24,12 +24,12 @@ MONITOR_SLUG = "gomining-daily-maintenance"
 # A single scheduled run may hit a one-off page-load hiccup unrelated to
 # whether the saved session is actually valid. Retrying a couple of times
 # in-process catches those without waiting for the next scheduled run,
-# which on the last attempt of the night could otherwise be ~20 hours away.
+# which can be many hours away.
 MAX_ATTEMPTS = 3
 RETRY_DELAY_SECONDS = 10
 
 # Set by maintenance.yml: "true" when a failure this run doesn't matter yet
-# (a later run tonight will retry, or today's tap already succeeded). Quiet
+# (a later run today will retry, or today's tap already succeeded). Quiet
 # failures go to Sentry as warnings, which don't email, and skip the cron
 # check-in. Unset (e.g. lock_extend.yml, local runs) means loud, as before.
 TAP_QUIET = os.environ.get("TAP_QUIET", "").strip().lower() == "true"
@@ -1417,10 +1417,10 @@ def run_for_account(playwright, label, env_var, cookies_json):
 
 # Sentry's cron monitor answers one question: did a tap succeed today?
 # It expects ONE check-in per UTC day, any time between the 00:00 UTC reset
-# and 09:00 UTC (5am ET), which leaves the last scheduled run (05:15, which
-# GitHub has been starting as late as ~07:30) time to finish. No OK by then
-# means a missed day, and Sentry opens an issue (which emails). This is also
-# what catches GitHub never starting the last-chance run at all.
+# and 21:00 UTC (4pm US Eastern in winter), which leaves the daytime catch-up
+# runs time to rescue a bad night and still leaves a few hours to act by hand.
+# No OK by then means a likely missed day, and Sentry opens an issue (which
+# emails). This is also what catches GitHub never starting the final run.
 #
 # One check-in per run, sent at the end (no IN_PROGRESS first, so a quiet
 # failure can simply send nothing). Runs at 23:xx UTC, before the reset,
@@ -1429,7 +1429,7 @@ def run_for_account(playwright, label, env_var, cookies_json):
 MONITOR_CONFIG = {
     "schedule": {"type": "crontab", "value": "0 0 * * *"},
     "timezone": "UTC",
-    "checkin_margin": 540,
+    "checkin_margin": 1260,
     "max_runtime": 10,
     "failure_issue_threshold": 1,
     "recovery_threshold": 1,
