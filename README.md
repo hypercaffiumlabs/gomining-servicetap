@@ -301,7 +301,9 @@ the log:
 
 - **"session expired"**: that account's session is dead. Fix: recapture
   cookies. Set up with the wizard? Sign in again — it goes straight to a
-  "refresh your login" screen, no re-forking. Otherwise: step 3 above.
+  "refresh your login" screen, no re-forking. A copy kept in a
+  GitHub organization works too: pick it from the list, and grant that
+  organization access if GitHub asks. Otherwise: step 3 above.
   GoMining invalidates sessions on their end sometimes; this is expected
   occasionally, not a bug.
 - **"session expired" right after enabling 2FA** (on GoMining or the

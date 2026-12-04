@@ -84,10 +84,22 @@
     <div id="signin-done" hidden class="ok"></div>
   </section>
 
+  <!-- STEP 2, when a copy already exists somewhere this sign-in can change -->
+  <section class="panel" id="panel-pick" hidden>
+    <h2>Step 2 — Pick your copy</h2>
+    <p>You can already change these copies of ServiceTap. Pick one to refresh its GoMining login. Check the name: the new login is saved into that repo.</p>
+    <p><select id="pick-repo"></select></p>
+    <div class="row">
+      <button id="btn-pick">Refresh this copy's login</button>
+      <button type="button" class="secondary" id="btn-pick-fork">Make my own copy instead</button>
+    </div>
+  </section>
+
   <!-- STEP 2: fork -->
   <section class="panel" id="panel-fork" hidden>
     <h2>Step 2 — Fork the repo</h2>
     <p>Creates your own copy at <code id="fork-target"></code>.</p>
+    <p class="dim">Already set up in a GitHub organization? Don't fork again: reload this page, and when GitHub asks you to approve the sign-in, grant access to that organization.</p>
     <button id="btn-fork">Fork it</button>
     <p id="fork-status" style="margin-top:10px;"></p>
   </section>
@@ -154,6 +166,9 @@ const WORKFLOW_FILE = ".github/workflows/maintenance.yml";
 // ---- Small helpers ------------------------------------------------------------------
 let accessToken = null;
 let ghLogin = null;
+// Whose copy is being set up or refreshed: the signed-in account, unless an existing copy in an
+// organization is picked.
+let repoOwner = null;
 
 function $(id) { return document.getElementById(id); }
 
@@ -301,18 +316,7 @@ async function startSignIn() {
       $("signin-done").textContent = "✓ Signed in as " + ghLogin;
       markDone("signin");
 
-      // Already set up under this account? Don't try to fork again -- GitHub would just find
-      // the same repo already there. Go straight to refreshing the login instead.
-      const existing = await gh(`/repos/${ghLogin}/${REPO_NAME}`);
-      const existingInfo = existing.ok ? await existing.json() : null;
-      if (existingInfo && existingInfo.fork) {
-        markDone("fork");
-        await enterRepairMode();
-        return;
-      }
-
-      $("fork-target").textContent = ghLogin + "/" + REPO_NAME;
-      showStep("fork");
+      await chooseCopy();
       return;
     }
     if (tok.error === "authorization_pending") { continue; }
@@ -333,7 +337,56 @@ async function startSignIn() {
   $("btn-signin").disabled = false;
 }
 
-// ---- Step 2: fork ---------------------------------------------------------------------
+// ---- Step 2: find existing copies, or fork --------------------------------------------
+// A repo only counts as this person's own fork if GitHub says it is a fork AND it really lives
+// under their account: after a repo is moved to an organization, its old address redirects there.
+async function findOwnFork() {
+  const res = await gh(`/repos/${ghLogin}/${REPO_NAME}`);
+  if (!res.ok) return null;
+  const info = await res.json();
+  return info.fork && info.owner.login.toLowerCase() === ghLogin.toLowerCase() ? info : null;
+}
+
+// Every copy this sign-in can change, including ones in organizations (and the original project,
+// for the people who maintain it).
+async function findCopies() {
+  const found = [];
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const res = await gh(`/user/repos?per_page=100&page=${page}&affiliation=owner,organization_member,collaborator`);
+      if (!res.ok) break;
+      const list = await res.json();
+      for (const r of list) if (r.name === REPO_NAME && r.permissions && r.permissions.push) found.push(r.full_name);
+      if (list.length < 100) break;
+    }
+  } catch (e) { /* the personal-fork check below still works without this list */ }
+  return found;
+}
+
+async function chooseCopy() {
+  const own = await findOwnFork();
+  const copies = await findCopies();
+  if (own && !copies.some((n) => n.toLowerCase() === own.full_name.toLowerCase())) copies.unshift(own.full_name);
+
+  // Only their own fork: nothing to ask.
+  if (own && copies.length === 1) return useCopy(own.full_name);
+
+  $("fork-target").textContent = ghLogin + "/" + REPO_NAME;
+  if (copies.length === 0) { showStep("fork"); return; }
+
+  const original = `${REPO_OWNER}/${REPO_NAME}`.toLowerCase();
+  $("pick-repo").replaceChildren(...copies.map((n) => Object.assign(document.createElement("option"),
+    { value: n, textContent: n.toLowerCase() === original ? n + " (the original project)" : n })));
+  if (own) $("pick-repo").value = own.full_name;
+  $("btn-pick-fork").hidden = !!own;
+  showStep("pick");
+}
+
+async function useCopy(fullName) {
+  repoOwner = fullName.split("/")[0];
+  markDone("fork");
+  await enterRepairMode();
+}
 async function doFork() {
   clearFatal();
   $("btn-fork").disabled = true;
@@ -348,9 +401,9 @@ async function doFork() {
   $("fork-status").textContent = "Waiting for GitHub to finish creating your copy…";
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
-    const check = await gh(`/repos/${ghLogin}/${REPO_NAME}`);
-    if (check.ok) {
+    if (await findOwnFork()) {
       $("fork-status").innerHTML = '<span class="ok">✓ Forked to ' + esc(ghLogin) + "/" + esc(REPO_NAME) + "</span>";
+      repoOwner = ghLogin;
       markDone("fork");
       showStep("accounts");
       return;
@@ -414,14 +467,14 @@ function addAccountBlock(defaultLabel, opts = {}) {
 async function enterRepairMode() {
   repairMode = true;
   $("accounts-heading").textContent = "Refresh your GoMining login";
-  $("accounts-intro").textContent = `Found your existing setup at ${ghLogin}/${REPO_NAME}. Paste a fresh login for whichever account(s) stopped working -- leave the others blank to leave them alone.`;
+  $("accounts-intro").textContent = `Found your existing setup at ${repoOwner}/${REPO_NAME}. Paste a fresh login for whichever account(s) stopped working -- leave the others blank to leave them alone.`;
   $("btn-add-account").hidden = true;
   $("cache-key-note").hidden = true;
   $("btn-configure").textContent = "Save & test";
 
   let labels = ["MAIN"];
   try {
-    const res = await gh(`/repos/${ghLogin}/${REPO_NAME}/contents/${WORKFLOW_FILE}`);
+    const res = await gh(`/repos/${repoOwner}/${REPO_NAME}/contents/${WORKFLOW_FILE}`);
     if (res.ok) {
       const meta = await res.json();
       const text = decodeURIComponent(escape(atob(meta.content.replace(/\n/g, ""))));
@@ -658,14 +711,14 @@ async function runConfigure() {
 
   try {
     logLine("Fetching your repo's encryption key…");
-    const keyRes = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/secrets/public-key`);
+    const keyRes = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/secrets/public-key`);
     if (!keyRes.ok) throw new Error("could not fetch the repo's public key: HTTP " + keyRes.status);
     const keyInfo = await keyRes.json();
     logLine("✓ Got it.", "ok");
 
     for (const a of accounts) {
       logLine(`Writing secret GOMINING_COOKIES_${a.label}…`);
-      await writeRepoSecret(ghLogin, REPO_NAME, keyInfo, "GOMINING_COOKIES_" + a.label, a.cookiesJson);
+      await writeRepoSecret(repoOwner, REPO_NAME, keyInfo, "GOMINING_COOKIES_" + a.label, a.cookiesJson);
       logLine(`✓ GOMINING_COOKIES_${a.label} saved.`, "ok");
     }
 
@@ -677,16 +730,16 @@ async function runConfigure() {
       logLine("✓ Done.", "ok");
     } else {
       logLine("Making a random encryption key for your saved logins…");
-      await writeRepoSecret(ghLogin, REPO_NAME, keyInfo, "COOKIE_CACHE_KEY", makeCacheKey());
+      await writeRepoSecret(repoOwner, REPO_NAME, keyInfo, "COOKIE_CACHE_KEY", makeCacheKey());
       logLine("✓ COOKIE_CACHE_KEY saved (the key itself is never shown or kept here).", "ok");
 
       logLine("Updating the workflow file to match your account label(s)…");
-      await rewriteWorkflowEnv(ghLogin, REPO_NAME, accounts);
+      await rewriteWorkflowEnv(repoOwner, REPO_NAME, accounts);
       logLine("✓ Workflow file updated.", "ok");
 
       for (const a of accounts.filter((x) => x.rotation && (x.rotation.plan || x.rotation.pool))) {
         logLine(`Saving the reward settings for ${a.label}…`);
-        const summary = await RewardRotation.save(gh, ghLogin, REPO_NAME, a.label, a.rotation, null);
+        const summary = await RewardRotation.save(gh, repoOwner, REPO_NAME, a.label, a.rotation, null);
         logLine(`✓ ${a.label}: ${summary}`, "ok");
       }
 
@@ -696,7 +749,7 @@ async function runConfigure() {
       // daily tap doesn't depend on it.
       logLine("Turning off the optional weekly lock re-extend job on your copy…");
       try {
-        const dis = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/workflows/lock_extend.yml/disable`, { method: "PUT" });
+        const dis = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/workflows/lock_extend.yml/disable`, { method: "PUT" });
         if (dis.ok || dis.status === 204) {
           logLine("✓ Left off. (You can turn it on later — see \"Optional: Weekly veGOMINING lock re-extend\" in the README.)", "ok");
         } else {
@@ -727,28 +780,30 @@ async function runConfigure() {
 // in the Actions cache; round 2 must start from that saved login. Checking the cache list after
 // each round proves the "no token" storage really works before the nightly schedule relies on it.
 async function countSavedLogins() {
-  const r = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/caches?key=gomining-login-&per_page=100`);
+  const r = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/caches?key=gomining-login-&per_page=100`);
   if (!r.ok) return null;
   const data = await r.json();
-  return (data.actions_caches || []).length;
+  return data.total_count; // not the page length, which stops growing at 100
 }
 
 // GitHub turns GitHub Actions off by default on every freshly forked repo (a security default,
 // nothing to do with this project) -- both a repo-wide switch and this workflow's own state need
 // flipping back on before a dispatch will work. Safe to repeat, so this runs before every round.
 async function enableActionsForFork() {
-  await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/permissions`, {
-    method: "PUT",
-    body: JSON.stringify({ enabled: true }),
-  });
-  await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/workflows/maintenance.yml/enable`, { method: "PUT" });
+  if (repoOwner.toLowerCase() !== REPO_OWNER.toLowerCase()) {
+    await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/permissions`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: true }),
+    });
+  }
+  await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/workflows/maintenance.yml/enable`, { method: "PUT" });
 }
 
 async function runOneRound(label) {
   $("test-status").textContent = label + ": turning on GitHub Actions for your fork…";
   await enableActionsForFork();
   const dispatchedAt = new Date();
-  const dispatchRes = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/workflows/maintenance.yml/dispatches`, {
+  const dispatchRes = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/workflows/maintenance.yml/dispatches`, {
     method: "POST",
     body: JSON.stringify({ ref: "main" }),
   });
@@ -761,7 +816,7 @@ async function runOneRound(label) {
   const findDeadline = Date.now() + 30000;
   while (Date.now() < findDeadline && !run) {
     await sleep(2000);
-    const runsRes = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/workflows/maintenance.yml/runs?per_page=5`);
+    const runsRes = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/workflows/maintenance.yml/runs?per_page=5`);
     if (runsRes.ok) {
       const runs = (await runsRes.json()).workflow_runs || [];
       run = runs.find((r) => new Date(r.created_at) >= new Date(dispatchedAt.getTime() - 5000)) || null;
@@ -769,12 +824,12 @@ async function runOneRound(label) {
   }
   if (!run) {
     fatal("The test run didn't show up yet. Check the Actions tab on your repo directly: " +
-          `https://github.com/${ghLogin}/${REPO_NAME}/actions`);
+          `https://github.com/${repoOwner}/${REPO_NAME}/actions`);
     return null;
   }
   const runDeadline = Date.now() + 6 * 60 * 1000;
   while (Date.now() < runDeadline) {
-    const r = await gh(`/repos/${ghLogin}/${REPO_NAME}/actions/runs/${run.id}`);
+    const r = await gh(`/repos/${repoOwner}/${REPO_NAME}/actions/runs/${run.id}`);
     const info = await r.json();
     if (info.status === "completed") return info;
     $("test-status").textContent = label + ": run is " + info.status + "… " + `(watch live: ${info.html_url})`;
@@ -820,8 +875,8 @@ async function runTest() {
   markDone("test");
   $("done-summary").innerHTML = ok && chained
     ? (repairMode
-        ? `Your login is refreshed and confirmed working. Your repo (<a href="https://github.com/${esc(ghLogin)}/${esc(REPO_NAME)}" target="_blank" rel="noopener">${esc(ghLogin)}/${esc(REPO_NAME)}</a>) will go back to running automatically every night.`
-        : `Everything's working. Your repo (<a href="https://github.com/${esc(ghLogin)}/${esc(REPO_NAME)}" target="_blank" rel="noopener">${esc(ghLogin)}/${esc(REPO_NAME)}</a>) will now run automatically every night, and there is no token to renew. The optional weekly lock re-extend job was left off -- see the README if you want it.`)
+        ? `Your login is refreshed and confirmed working. Your repo (<a href="https://github.com/${esc(repoOwner)}/${esc(REPO_NAME)}" target="_blank" rel="noopener">${esc(repoOwner)}/${esc(REPO_NAME)}</a>) will go back to running automatically every night.`
+        : `Everything's working. Your repo (<a href="https://github.com/${esc(repoOwner)}/${esc(REPO_NAME)}" target="_blank" rel="noopener">${esc(repoOwner)}/${esc(REPO_NAME)}</a>) will now run automatically every night, and there is no token to renew. The optional weekly lock re-extend job was left off -- see the README if you want it.`)
     : `Setup finished, but the second test run did not pass -- check the log link above.`;
   showStep("done");
   markDone("done");
@@ -830,6 +885,8 @@ async function runTest() {
 // ---- Wire up ---------------------------------------------------------------------------
 $("btn-signin").addEventListener("click", startSignIn);
 $("btn-fork").addEventListener("click", doFork);
+$("btn-pick").addEventListener("click", () => useCopy($("pick-repo").value));
+$("btn-pick-fork").addEventListener("click", () => { clearFatal(); showStep("fork"); });
 $("btn-add-account").addEventListener("click", () => addAccountBlock("SECOND"));
 $("btn-configure").addEventListener("click", runConfigure);
 $("btn-test").addEventListener("click", runTest);
