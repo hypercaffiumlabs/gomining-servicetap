@@ -135,7 +135,7 @@ Optional, wired in `gomining_maintenance.py` guarded by `if SENTRY_DSN:`. Two th
 
 ## Wizard: finding an existing copy (added 2026-12-03)
 
-After sign-in `chooseCopy()` goes straight to "refresh your login" if the only copy is the user's own fork, shows a pick list if they can change copies elsewhere (organizations, or this original project for maintainers), and otherwise offers to fork. A repo counts as the user's own fork only if GitHub reports `fork: true` **and** the owner is them: this project's old `jdobbsclt/` address redirects here, and without that check the wizard could write into the original by accident. Everything from the repair step onward uses `repoOwner`, not `ghLogin`.
+After sign-in `chooseCopy()` goes straight to "refresh your login" if the only copy is the user's own fork, shows a pick list if they can change copies elsewhere (organizations, or this original project for maintainers), and otherwise offers to fork. A repo counts as the user's own fork only if GitHub reports `fork: true` **and** the owner is them: this project's old `jdobbsclt/` address redirects here, and without that check the wizard could write into the original by accident. Everything from the repair step onward uses `repoOwner`, not `ghLogin`. **Security:** `isTrustedCopy()` only lists repos where the user has admin (no collaborator invites) that are this project or a real fork of it; a saved login is readable by whoever controls the repo's workflows, so don't loosen this.
 
 ## Quiet vs loud failures (added 2026-10-24; daytime catch-ups 2026-12-02)
 

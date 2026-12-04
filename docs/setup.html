@@ -87,7 +87,7 @@
   <!-- STEP 2, when a copy already exists somewhere this sign-in can change -->
   <section class="panel" id="panel-pick" hidden>
     <h2>Step 2 — Pick your copy</h2>
-    <p>You can already change these copies of ServiceTap. Pick one to refresh its GoMining login. Check the name: the new login is saved into that repo.</p>
+    <p>You manage these copies of ServiceTap. Pick one to refresh its GoMining login. <strong>Check the name:</strong> the new login is saved into that repo, and whoever else manages it can use it.</p>
     <p><select id="pick-repo"></select></p>
     <div class="row">
       <button id="btn-pick">Refresh this copy's login</button>
@@ -347,16 +347,29 @@ async function findOwnFork() {
   return info.fork && info.owner.login.toLowerCase() === ghLogin.toLowerCase() ? info : null;
 }
 
-// Every copy this sign-in can change, including ones in organizations (and the original project,
+// A login saved into a repo can be read by whoever controls that repo's workflows, so only offer
+// ones this person controls: admin rights (not just an invitation to push), under their own
+// account or an organization they belong to, and either the original project or a real fork of it.
+async function isTrustedCopy(r) {
+  if (r.name !== REPO_NAME || !(r.permissions && r.permissions.admin)) return false;
+  const original = `${REPO_OWNER}/${REPO_NAME}`.toLowerCase();
+  if (r.full_name.toLowerCase() === original) return true;
+  const res = await gh(`/repos/${r.full_name}`);
+  if (!res.ok) return false;
+  const info = await res.json();
+  return !!info.fork && [info.parent, info.source].some((p) => p && p.full_name.toLowerCase() === original);
+}
+
+// Every copy this person controls, including ones in organizations (and the original project,
 // for the people who maintain it).
 async function findCopies() {
   const found = [];
   try {
     for (let page = 1; page <= 10; page++) {
-      const res = await gh(`/user/repos?per_page=100&page=${page}&affiliation=owner,organization_member,collaborator`);
+      const res = await gh(`/user/repos?per_page=100&page=${page}&affiliation=owner,organization_member`);
       if (!res.ok) break;
       const list = await res.json();
-      for (const r of list) if (r.name === REPO_NAME && r.permissions && r.permissions.push) found.push(r.full_name);
+      for (const r of list) if (await isTrustedCopy(r)) found.push(r.full_name);
       if (list.length < 100) break;
     }
   } catch (e) { /* the personal-fork check below still works without this list */ }
@@ -468,6 +481,9 @@ async function enterRepairMode() {
   repairMode = true;
   $("accounts-heading").textContent = "Refresh your GoMining login";
   $("accounts-intro").textContent = `Found your existing setup at ${repoOwner}/${REPO_NAME}. Paste a fresh login for whichever account(s) stopped working -- leave the others blank to leave them alone.`;
+  if (repoOwner.toLowerCase() !== ghLogin.toLowerCase()) {
+    $("accounts-intro").textContent += ` Note: this copy belongs to "${repoOwner}", not your personal account. Only continue if you trust everyone who manages it.`;
+  }
   $("btn-add-account").hidden = true;
   $("cache-key-note").hidden = true;
   $("btn-configure").textContent = "Save & test";
