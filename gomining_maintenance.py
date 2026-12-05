@@ -166,6 +166,13 @@ COOKIE_CACHE_DIR = os.environ.get("COOKIE_CACHE_DIR", "cookie-cache")
 COOKIE_CACHE_KEY = os.environ.get("COOKIE_CACHE_KEY", "").strip()
 COOKIE_CACHE_VERSION = 1
 
+# COOKIE_STORE=profile (self-hosted, always-on machine): no cookies are copied anywhere. Each account
+# has its own real browser profile under GOMINING_PROFILE_DIR, signed into by hand once, and every
+# run reopens it. Needed since GoMining began binding a login to a key that never leaves the browser
+# that created it (seen 2026-12-05), which a copied set of cookies can't renew.
+PROFILE_DIR = os.environ.get("GOMINING_PROFILE_DIR", "").strip()
+BROWSER_CHANNEL = os.environ.get("GOMINING_BROWSER_CHANNEL", "chrome").strip() or None
+
 # label -> fingerprint of the seed secret this run started from, and which store the login came from
 seed_fingerprints = {}
 cookie_sources = {}
@@ -179,8 +186,10 @@ def _fernet():
 
 def cookie_store_config_error():
     """Why the configured cookie store can't work, or None if it's fine."""
-    if COOKIE_STORE not in ("secret", "cache"):
-        return f"COOKIE_STORE must be 'secret' or 'cache', not {COOKIE_STORE!r}."
+    if COOKIE_STORE not in ("secret", "cache", "profile"):
+        return f"COOKIE_STORE must be 'secret', 'cache' or 'profile', not {COOKIE_STORE!r}."
+    if COOKIE_STORE == "profile" and not PROFILE_DIR:
+        return "COOKIE_STORE is 'profile' but GOMINING_PROFILE_DIR is not set."
     if COOKIE_STORE != "cache":
         return None
     if not COOKIE_CACHE_KEY:
@@ -1272,16 +1281,26 @@ def report(label, message, level="error", loud=False):
 
 
 def run_for_account(playwright, label, env_var, cookies_json):
-    cookies = json.loads(cookies_json)
-
-    browser = playwright.chromium.launch(headless=True)
-    context = browser.new_context(
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    if COOKIE_STORE == "profile":
+        path = os.path.join(PROFILE_DIR, label)
+        if not os.path.isdir(path):
+            report(label, f"no signed-in browser profile at {path}.", loud=True)
+            return False
+        # The signed-in browser itself: it needs a display (e.g. run under xvfb-run).
+        browser = None
+        context = playwright.chromium.launch_persistent_context(
+            path, channel=BROWSER_CHANNEL, headless=False, args=["--password-store=basic"]
         )
-    )
-    context.add_cookies(cookies)
+    else:
+        cookies = json.loads(cookies_json)
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            )
+        )
+        context.add_cookies(cookies)
     success = False
     # True as soon as the dashboard renders for a real logged-in session
     # (not the guest stub) — the earliest point the cookie rotation from
@@ -1409,10 +1428,11 @@ def run_for_account(playwright, label, env_var, cookies_json):
                 apply_reward_rotation(context, label)
             if COOKIE_STORE == "cache":
                 persist_cookies_to_cache(label, context)
-            else:
+            elif COOKIE_STORE == "secret":
                 persist_refreshed_cookies(label, env_var, context)
-        context.close()
-        browser.close()
+        context.close()  # in profile mode this is what writes the renewed login to disk
+        if browser:
+            browser.close()
 
 
 # Sentry's cron monitor answers one question: did a tap succeed today?
@@ -1475,13 +1495,14 @@ def main():
 
     with sync_playwright() as playwright:
         for account in ACCOUNTS:
-            cookies_json = os.environ.get(account["env_var"])
-            if not cookies_json:
-                report(account["label"], f"no cookies found in {account['env_var']}.")
-                results[account["label"]] = False
-                continue
-
-            cookies_json = load_cookies_for_run(account["label"], cookies_json)
+            cookies_json = None
+            if COOKIE_STORE != "profile":
+                cookies_json = os.environ.get(account["env_var"])
+                if not cookies_json:
+                    report(account["label"], f"no cookies found in {account['env_var']}.")
+                    results[account["label"]] = False
+                    continue
+                cookies_json = load_cookies_for_run(account["label"], cookies_json)
             results[account["label"]] = run_for_account(
                 playwright, account["label"], account["env_var"], cookies_json
             )
