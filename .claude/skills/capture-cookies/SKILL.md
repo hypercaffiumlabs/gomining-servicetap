@@ -1,6 +1,6 @@
 ---
 name: capture-cookies
-description: Capture a fresh GoMining session and save it as this repo's GitHub secret. Use when a scheduled run fails with "session expired" (or the older "redirected to login"), when setting up a new account for the first time, or when the user asks to "recapture cookies" / "refresh the session" / "re-login" for a GoMining account.
+description: Capture a fresh GoMining session (cookies plus its device key) and save it as this repo's GitHub secret. Use when a scheduled run fails with "session expired" (or the older "redirected to login"), when setting up a new account for the first time, or when the user asks to "recapture cookies" / "refresh the session" / "re-login" for a GoMining account.
 disable-model-invocation: true
 ---
 
@@ -8,32 +8,25 @@ disable-model-invocation: true
 
 This repo's automation authenticates via saved session cookies, not passwords (see `CLAUDE.md`). When a session dies (a "session expired" line in a run log — or the page showing GoMining's signup screen instead of the dashboard), get a fresh one and update the corresponding GitHub secret. This must be done live, with the actual account owner present — only they can complete the Google login step; you never see or ask for their password or 2FA code.
 
-## Procedure (Playwright MCP)
+## The device key (required since about 2026-12-03)
 
-There used to be a standalone `recapture.py` script the user could run themselves. It's been removed: Google reliably blocks automated ("Continue with Google") logins driven by a script — "This browser or app may not be secure" — as a deliberate anti-automation policy, not a fixable bug. Driving a visible browser through the Playwright MCP yourself, with the user completing only the login step, is the working replacement and is now the only supported path.
+GoMining binds every session to an ECDSA key that its web app keeps in the browser's IndexedDB (`gmt-device-key`). Token refreshes must be signed with it; an unsigned refresh revokes the whole session. So a capture is **cookies + device key**, saved together as
+`{"cookies": [...], "device": {"userId", "deviceId", "privateJwk", "publicJwk"}}`. A cookies-only capture works for about an hour and then dies (see "Device-bound sessions" in `gomining_maintenance.py`).
 
-1. Confirm which account needs recapturing if not already clear — check `GOMINING_ACCOUNT_LABELS` in `.github/workflows/maintenance.yml` for the configured labels (e.g. `MAIN` → secret `GOMINING_COOKIES_MAIN`).
-2. Open a live browser to the login page: `mcp__playwright__browser_navigate` → `https://app.gomining.com/login`. If the browser might still hold a previous session's cookies (recapturing a second account in the same session), clear them first via `browser_run_code_unsafe`: `await page.context().clearCookies()`, then navigate again.
-3. Tell the user the browser is ready and ask them to log in themselves via "Continue with Google." Wait for their confirmation. Do not screenshot while they are on Google's pages.
-4. Confirm login actually succeeded — via `browser_run_code_unsafe`, navigate to `https://app.gomining.com/nft-miners`, wait a few seconds, and check that the maintenance button renders (`button:has(icon-broom)` visible) and that an `access_token` cookie is present. GoMining no longer redirects logged-out visitors to `/login`, so a URL check is not enough — verify a logged-in signal.
-5. Extract the relevant cookies via `browser_run_code_unsafe`, keeping only the standard Playwright fields (drop `partitionKey` / `_crHasCrossSiteAncestor`, which can break `add_cookies` on import):
-   ```js
-   async (page) => {
-     const keep = ['access_token', 'refresh_token', 'cf_clearance'];
-     const fields = ['name','value','domain','path','expires','httpOnly','secure','sameSite'];
-     return (await page.context().cookies())
-       .filter(c => c.domain.includes('gomining.com') && keep.includes(c.name))
-       .map(c => Object.fromEntries(fields.map(f => [f, c[f]])));
-   }
-   ```
-   A healthy capture has all three names, including `access_token` and `refresh_token`. (GoMining's cookie set changed on 2026-09-06 — the older `brwsr` / `irtps` / `sa-user-id*` / `viewport` cookies are gone. Keep this list in sync with `KEEP_COOKIE_NAMES` in `gomining_maintenance.py`.)
-6. Save the returned JSON array to a local scratch file (never inside this repo — it must never be committed) using the session's scratchpad directory, then push it straight to the secret (from inside the repo directory so `gh` infers the repo from the git remote):
-   ```
-   gh secret set GOMINING_COOKIES_<LABEL> < <scratch-file-path>
-   ```
-   If `gh` is logged in as more than one account, make sure the one with push access to this repo is active first (`gh auth switch`).
-7. Close the browser (`mcp__playwright__browser_close`) and delete the scratch file.
-8. Verify: `gh workflow run "Daily Service Button Tap"`, then check the run log shows that account succeeding instead of "session expired".
+The app creates the key as non-extractable, so it has to be planted **before** the login: the app reuses whatever key is already in IndexedDB.
+
+## Procedure
+
+Google blocks scripted logins ("This browser or app may not be secure"), so the account owner logs in themselves and Claude does the rest in a visible browser it can drive: the Playwright MCP (`browser_navigate`, `browser_run_code_unsafe`) or Claude in Chrome (`navigate`, `javascript_tool`). Every step below is plain page JavaScript, so it works in either.
+
+1. Confirm which account (`GOMINING_ACCOUNT_LABELS` in `.github/workflows/maintenance.yml`, e.g. `MAIN` → secret `GOMINING_COOKIES_MAIN`).
+2. Open `https://app.gomining.com/login` in a Claude tab. Check with `cookieStore.getAll()` (names only) that there is no `access_token`/`refresh_token`; if there is, stop and ask (a live session in that browser would compete with the bot's).
+3. Plant an extractable key: `crypto.subtle.generateKey({name:'ECDSA',namedCurve:'P-256'}, true, ['sign','verify'])`, export the public half as JWK, open IndexedDB `gmt-device-key` at version 2 (create stores `key` and `deviceIds` if missing), put `{privateKey, publicJwk}` at key `current`, clear `deviceIds`, and remove every `localStorage` entry starting with `gmt-device-key:`. Reload the page (the app caches the key in memory), then check the record in IndexedDB is still yours (`privateKey.extractable === true`).
+4. Ask the user to log in ("Continue with Google") and say when the dashboard shows. Do not look at Google's pages.
+5. Check: the maintenance button renders (`button icon-broom`, no `.nft-page-stub__guest-title`), the IndexedDB key is still the extractable one, and `deviceIds` has exactly one entry (user id → device id).
+6. Build the login in the page and copy it with `navigator.clipboard.writeText(...)` (Claude in Chrome blocks token values in tool output; with the Playwright MCP you can return the JSON and write it to a scratch file outside the repo instead): cookies `access_token`, `refresh_token` from `cookieStore.getAll()` as `{name, value, domain: '.gomining.com', path: '/', expires: <seconds>, secure: true, sameSite: 'Lax'}`, plus `device = {userId, deviceId, privateJwk: await crypto.subtle.exportKey('jwk', privateKey), publicJwk}`. Then pipe it into `gh secret set GOMINING_COOKIES_<LABEL>` from inside the repo (`Get-Clipboard -Raw | gh secret set ...` on Windows, `pbpaste | gh secret set ...` on macOS) and clear the clipboard or delete the scratch file.
+7. Take the session out of the browser **without logging out** (logging out revokes the bot's copy too): delete the `access_token` and `refresh_token` cookies, `indexedDB.deleteDatabase('gmt-device-key')`, remove the `gmt-device-key:*` localStorage entries, close the tab or browser, and ask the user to close any other GoMining tab in that browser.
+8. Verify: `gh workflow run "Daily Service Button Tap"`; the log must show `device key loaded into the browser` and the account OK. The real test is the next run more than an hour later (the first one that needs a signed refresh).
 
 ## Notes
 
