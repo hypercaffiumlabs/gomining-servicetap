@@ -63,6 +63,135 @@ if SENTRY_DSN:
 # persist_refreshed_cookies).
 KEEP_COOKIE_NAMES = ["access_token", "refresh_token", "cf_clearance"]
 
+# ---- Device-bound sessions (GoMining, since about 2026-12-03) ----------------------------------
+#
+# At login GoMining's web app creates an ECDSA P-256 key pair in the browser (IndexedDB database
+# "gmt-device-key", store "key", record "current"), sends the public half with the login and gets
+# back a device id (store "deviceIds", keyed by user id). Every token refresh after that must carry
+# X-Device-Id and X-Device-Proof, a signature over "<refresh_token>.<unix time>" made with that key.
+# A refresh without it is refused and the whole session is revoked ("device_mismatch").
+#
+# The access token lasts about an hour, so cookies alone only work for an hour after capture; the
+# first run that needs a refresh kills the session. The fix: capture the key together with the
+# cookies (the capture-cookies skill makes it exportable before the login) and put it back into
+# the bot's IndexedDB before GoMining's app loads. The app then signs its own refreshes.
+#
+# The saved login is therefore either a plain cookie array (old format, no key) or
+#   {"cookies": [...], "device": {"userId", "deviceId", "privateJwk", "publicJwk"}}.
+DEVICE_DB = "gmt-device-key"
+# A same-origin URL the browser never really fetches: run_for_account answers it with an empty
+# page, so the key can be written into GoMining's IndexedDB before any of GoMining's code runs.
+SEED_PAGE_URL = "https://app.gomining.com/__servicetap_seed"
+
+_SEED_DEVICE_JS = """async (device) => {
+  const priv = await crypto.subtle.importKey('jwk', device.privateJwk,
+    {name: 'ECDSA', namedCurve: 'P-256'}, false, ['sign']);
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open('gmt-device-key', 2);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('key')) d.createObjectStore('key');
+      if (!d.objectStoreNames.contains('deviceIds')) d.createObjectStore('deviceIds');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['key', 'deviceIds'], 'readwrite');
+    tx.objectStore('key').put({privateKey: priv, publicJwk: device.publicJwk}, 'current');
+    const ids = tx.objectStore('deviceIds');
+    ids.clear();
+    ids.put(device.deviceId, device.userId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+  localStorage.setItem('gmt-device-key:last-user-id', device.userId);
+  return true;
+}"""
+
+_READ_DEVICE_IDS_JS = """async () => {
+  const db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open('gmt-device-key', 2);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('key')) d.createObjectStore('key');
+      if (!d.objectStoreNames.contains('deviceIds')) d.createObjectStore('deviceIds');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  const store = db.transaction('deviceIds', 'readonly').objectStore('deviceIds');
+  const [keys, values] = await Promise.all([store.getAllKeys(), store.getAll()].map(
+    (req) => new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    })));
+  db.close();
+  return keys.map((k, i) => [String(k), values[i]]);
+}"""
+
+
+def _valid_device(device):
+    if not isinstance(device, dict):
+        return False
+    priv, pub = device.get("privateJwk"), device.get("publicJwk")
+    return (all(isinstance(device.get(k), str) and device.get(k) for k in ("userId", "deviceId"))
+            and isinstance(priv, dict) and priv.get("kty") == "EC" and isinstance(priv.get("d"), str)
+            and isinstance(pub, dict) and pub.get("kty") == "EC")
+
+
+def parse_login(login_json):
+    """(cookies, device) from a saved login in either format; device is None if there is no key."""
+    data = json.loads(login_json)
+    if isinstance(data, list):
+        return data, None
+    if not isinstance(data, dict) or not isinstance(data.get("cookies"), list):
+        raise ValueError("a saved login must be a cookie array or an object with a 'cookies' array")
+    device = data.get("device")
+    return data["cookies"], (device if _valid_device(device) else None)
+
+
+def dump_login(cookies, device):
+    return json.dumps(cookies if device is None else {"cookies": cookies, "device": device})
+
+
+def _open_seed_page(context):
+    page = context.new_page()
+    page.goto(SEED_PAGE_URL, wait_until="domcontentloaded", timeout=15000)
+    return page
+
+
+def seed_device_key(context, label, device):
+    """Write the captured device key into this browser before GoMining's app loads."""
+    page = _open_seed_page(context)
+    try:
+        page.evaluate(_SEED_DEVICE_JS, device)
+    finally:
+        page.close()
+    print(f"[{label}] device key loaded into the browser (device id ...{device['deviceId'][-4:]}).")
+
+
+def current_device(context, label, device):
+    """The device record to save after this run. GoMining may hand out a new device id on a
+    refresh, and the app stores it in IndexedDB, so read it back. Never raises."""
+    if device is None:
+        return None
+    try:
+        page = _open_seed_page(context)
+        try:
+            ids = dict(page.evaluate(_READ_DEVICE_IDS_JS))
+        finally:
+            page.close()
+        new_id = ids.get(device["userId"])
+        if isinstance(new_id, str) and new_id and new_id != device["deviceId"]:
+            print(f"[{label}] GoMining issued a new device id; saving it.")
+            return {**device, "deviceId": new_id}
+    except Exception as exc:  # noqa: BLE001 -- keep the old id rather than lose the save
+        print(f"[{label}] WARNING: could not read the device id back ({type(exc).__name__}); "
+              "keeping the one this run started with.")
+    return device
+
 # Which accounts to run, driven by GOMINING_ACCOUNT_LABELS (comma-separated,
 # e.g. "PRIMARY,SECONDARY") so forks can run 1 or N accounts without touching this
 # file -- just set that variable and add a matching GOMINING_COOKIES_<LABEL>
@@ -104,7 +233,7 @@ _ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 mining_discounts = {}
 
 
-def persist_refreshed_cookies(label, env_var, context):
+def persist_refreshed_cookies(label, env_var, context, device=None):
     """Save this account's current cookies back to its GitHub secret.
 
     The site appears to rotate its refresh token on use — the first
@@ -128,7 +257,7 @@ def persist_refreshed_cookies(label, env_var, context):
 
     cookies = context.cookies()
     relevant = [c for c in cookies if c["domain"].endswith("gomining.com") and c["name"] in KEEP_COOKIE_NAMES]
-    cookies_json = json.dumps(relevant)
+    cookies_json = dump_login(relevant, device)
 
     try:
         subprocess.run(
@@ -231,16 +360,17 @@ def load_cookies_for_run(label, seed_json):
         cookies = payload.get("cookies")
         if not isinstance(cookies, list) or not _has_login(cookies):
             raise ValueError("saved login is incomplete")
+        device = payload.get("device")
         cookie_sources[label] = "cache"
         print(f"[{label}] cookie store: using the saved login from {payload.get('saved_at', 'an earlier run')}.")
-        return json.dumps(cookies)
+        return dump_login(cookies, device if _valid_device(device) else None)
     except Exception as exc:  # noqa: BLE001 -- a bad, old or foreign cache must never break the run
         print(f"[{label}] cookie store: the saved login could not be used ({type(exc).__name__}) -- "
               "falling back to the repo secret.")
         return seed_json
 
 
-def persist_cookies_to_cache(label, context):
+def persist_cookies_to_cache(label, context, device=None):
     """Save this account's current login, encrypted, for the next run's restore step. Never raises.
 
     Like persist_refreshed_cookies, called whenever the session was confirmed authenticated, so a
@@ -261,6 +391,8 @@ def persist_cookies_to_cache(label, context):
             "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "cookies": cookies,
         }
+        if device is not None:
+            payload["device"] = device
         os.makedirs(COOKIE_CACHE_DIR, exist_ok=True)
         path = _cache_file(label)
         tmp = path + ".tmp"
@@ -1272,16 +1404,35 @@ def report(label, message, level="error", loud=False):
 
 
 def run_for_account(playwright, label, env_var, cookies_json):
-    cookies = json.loads(cookies_json)
+    cookies, device = parse_login(cookies_json)
 
     browser = playwright.chromium.launch(headless=True)
     context = browser.new_context(
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-        )
+        ),
+        # GoMining's service worker would answer SEED_PAGE_URL itself, past context.route.
+        service_workers="block",
     )
+    context.route(SEED_PAGE_URL, lambda route: route.fulfill(
+        status=200, content_type="text/html", body="<!doctype html><title>seed</title>"))
     context.add_cookies(cookies)
+    if device is None:
+        # Without the key GoMining refuses the first token refresh and revokes the session, so
+        # this login only works while its access token (about an hour) is still valid.
+        print(f"[{label}] WARNING: this login has no device key; it will die at the first token "
+              "refresh. Re-capture it with the capture-cookies skill.")
+    else:
+        try:
+            seed_device_key(context, label, device)
+        except Exception as exc:  # noqa: BLE001
+            # Loading the app now would refresh unsigned and revoke the session; stop here.
+            report(label, f"could not load the device key into the browser ({type(exc).__name__}: {exc}); "
+                          "skipped the tap so the session is not revoked.")
+            context.close()
+            browser.close()
+            return False
     success = False
     # True as soon as the dashboard renders for a real logged-in session
     # (not the guest stub) — the earliest point the cookie rotation from
@@ -1407,10 +1558,11 @@ def run_for_account(playwright, label, env_var, cookies_json):
                 extend_locks_for_account(context, label)
             else:
                 apply_reward_rotation(context, label)
+            device = current_device(context, label, device)
             if COOKIE_STORE == "cache":
-                persist_cookies_to_cache(label, context)
+                persist_cookies_to_cache(label, context, device)
             else:
-                persist_refreshed_cookies(label, env_var, context)
+                persist_refreshed_cookies(label, env_var, context, device)
         context.close()
         browser.close()
 
